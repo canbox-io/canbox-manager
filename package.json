@@ -5,6 +5,13 @@
     "main": "main.js",
     "license": "Apache-2.0",
     "author": "rexlevin",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/canbox-io/canbox-manager.git"
+    },
+    "bugs": {
+        "url": "https://github.com/canbox-io/canbox-manager/issues"
+    },
     "scripts": {
         "dev": "vite --host 0.0.0.0 --port 5101",
         "build": "vite build",
