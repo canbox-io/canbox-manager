@@ -71,6 +71,9 @@ const logger = {
 };
 
 let mainWindow = null;
+// 退出可靠性：前端是否已注册关闭监听、壳侧是否已放行关闭
+let rendererExitReady = false;
+let forceClose = false;
 
 // ====== Manager 专用 IPC Handlers ======
 
@@ -4817,6 +4820,19 @@ function createWindow() {
 
     console.timeEnd('[startup] BrowserWindow 创建');
 
+    // 退出可靠性：每次建窗重置前端就绪标志，并跟踪前端不可用场景
+    rendererExitReady = false;
+    forceClose = false;
+    mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+        if (isMainFrame && !isInPlace) rendererExitReady = false;
+    });
+    mainWindow.webContents.on('did-fail-load', (_event, _code, _desc, _url, isMainFrame) => {
+        if (isMainFrame) rendererExitReady = false;
+    });
+    mainWindow.webContents.on('render-process-gone', () => {
+        rendererExitReady = false;
+    });
+
     const isDev = process.env.NODE_ENV === 'development';
     console.log(`[startup] 模式: ${isDev ? '开发 (loadURL)' : '生产 (loadFile)'}`);
 
@@ -4841,7 +4857,17 @@ function createWindow() {
     mainWindow.on('unmaximize', saveWindowState);
     mainWindow.on('enter-full-screen', saveWindowState);
     mainWindow.on('leave-full-screen', saveWindowState);
-    mainWindow.on('close', saveWindowState);
+    mainWindow.on('close', (event) => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        saveWindowState();
+        if (forceClose) return;
+        if (!rendererExitReady || mainWindow.webContents.isCrashed()) {
+            forceClose = true;
+            return;
+        }
+        event.preventDefault();
+        mainWindow.webContents.send('manager.requestClose');
+    });
 
     // 应用保存的缩放比例（dom-ready 后设置，避免闪烁）
     mainWindow.webContents.on('dom-ready', () => {
@@ -4858,6 +4884,21 @@ function createWindow() {
         }
     });
 }
+
+// 退出可靠性：前端注册关闭监听后声明就绪
+ipcMain.on('manager.closeHandlerReady', (event) => {
+    if (mainWindow && event.sender === mainWindow.webContents) rendererExitReady = true;
+});
+
+// 前端确认关闭后调用：置位放行标志，再走统一 close 流程
+ipcMain.handle('manager.performClose', (event) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+        return { ok: false };
+    }
+    forceClose = true;
+    mainWindow.close();
+    return { ok: true };
+});
 
 /**
  * Vue 挂载完成后通过 IPC 通知主进程显示窗口

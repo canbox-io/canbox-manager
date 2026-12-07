@@ -156,7 +156,11 @@ const api = {
         openUrl: (url) => ipcRenderer.invoke('manager.shell.openUrl', url),
 
         // 事件监听
-        appReady: () => ipcRenderer.invoke('manager.appReady')
+        appReady: () => ipcRenderer.invoke('manager.appReady'),
+        // 退出可靠性：注册关闭请求、声明就绪、确认关闭
+        closeHandlerReady: () => ipcRenderer.send('manager.closeHandlerReady'),
+        performClose: () => ipcRenderer.invoke('manager.performClose'),
+        onRequestClose: (callback) => ipcRenderer.on('manager.requestClose', () => callback())
     }
 };
 

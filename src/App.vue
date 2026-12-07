@@ -36,6 +36,9 @@ function handleShortcutKey(event) {
 }
 
 onMounted(() => {
+    // 退出可靠性：先注册关闭请求处理，再声明前端已就绪
+    window.api?.manager?.onRequestClose?.(() => window.api.manager.performClose());
+    window.api?.manager?.closeHandlerReady?.();
     // 全局订阅下载进度事件（应用生命周期内只订阅一次）
     electronStore.subscribe();
     window.api?.manager?.appReady?.();
