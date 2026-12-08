@@ -192,8 +192,49 @@ function parseRepo(repoUrl) {
 }
 
 /**
+ * 通过平台 API 读取仓库默认分支
+ *
+ * Gitee 对匿名 info/refs 请求返回 401，无法从 git 协议判断默认分支，
+ * 必须走平台 API 的 default_branch 字段；GitHub / GitLab 同样适用。
+ *
+ * @param {{host:string, owner:string, repo:string, platform:string}} info parseRepo 结果
+ * @returns {Promise<string|null>} 默认分支名，取不到返回 null
+ */
+async function fetchDefaultBranchByApi(info) {
+    let apiUrl = null;
+    switch (info.platform) {
+        case 'github':
+            apiUrl = `https://api.github.com/repos/${info.owner}/${info.repo}`;
+            break;
+        case 'gitee':
+            apiUrl = `https://gitee.com/api/v5/repos/${info.owner}/${info.repo}`;
+            break;
+        case 'gitlab':
+            apiUrl = `https://${info.host}/api/v4/projects/${encodeURIComponent(`${info.owner}/${info.repo}`)}`;
+            break;
+        default:
+            return null;
+    }
+    try {
+        // 直连优先，GitHub API 域名追加镜像兜底（fetchJson 内已实现）
+        const { data, statusCode, networkError } = await fetchJson(apiUrl, { 'Accept': 'application/vnd.github+json' });
+        const branch = data && data.default_branch;
+        if (branch) {
+            logger.info('[repo-probe] detectDefaultBranch: api detected=%s url=%s', branch, apiUrl);
+            return branch;
+        }
+        logger.info('[repo-probe] detectDefaultBranch: api no default_branch status=%s networkError=%s url=%s',
+            statusCode, networkError || '(none)', apiUrl);
+    } catch (e) {
+        logger.info('[repo-probe] detectDefaultBranch: api failed: %s url=%s', e.message, apiUrl);
+    }
+    return null;
+}
+
+/**
  * 探测仓库默认分支
- * 优先用 git upload-pack info/refs，失败 fallback
+ * 优先用 git upload-pack info/refs；不可用时用平台 API 的 default_branch；
+ * 最后才退回静态假设（GitHub 为 main，其它平台为 master）
  */
 async function detectDefaultBranch(repoUrl) {
     const info = parseRepo(repoUrl);
@@ -217,6 +258,9 @@ async function detectDefaultBranch(repoUrl) {
     } else {
         logger.info('[repo-probe] detectDefaultBranch: info/refs unavailable, url=%s', probeUrl);
     }
+    // info/refs 不可用（Gitee 匿名请求固定 401）时，用平台 API 读真实默认分支
+    const apiBranch = await fetchDefaultBranchByApi(info);
+    if (apiBranch) return apiBranch;
     const fallback = info.platform === 'github' ? 'main' : 'master';
     logger.info('[repo-probe] detectDefaultBranch: fallback=%s url=%s', fallback, repoUrl);
     return fallback;
@@ -302,6 +346,8 @@ function getReleaseApiUrl(repoUrl, tag) {
  * 资产名匹配兼容：canbox-developer 打包时用 pkg.id || pkg.name 作为 zip 前缀，
  * 仓库 package.json 中 id 与 name 可能不同（如 id=com.github.xxx.cb-jsonbox,
  * name=cb-jsonbox），因此这里同时用 id 和 name 作为候选前缀匹配。
+ * 且仓库改动 id（如从 com.github.* 改为 com.gitee.*）后历史 release 资产名不会重打，
+ * 故匹配放宽为「以 -{version}.zip 结尾（允许 -{platform}-{arch} 后缀）+ 资产名包含候选前缀」。
  *
  * @param {string} repoUrl 仓库地址
  * @param {string} appIdentifier APP 标识（优先 pkg.id，兜底 pkg.name）
@@ -312,12 +358,13 @@ function getReleaseApiUrl(repoUrl, tag) {
 async function getReleaseDownloadUrl(repoUrl, appIdentifier, name, version) {
     // 候选资产名前缀（去重）：id 优先 + name 兜底
     const prefixCandidates = Array.from(new Set([appIdentifier, name].filter(Boolean)));
-    // 匹配函数：资产名以 "{prefix}-{version}.zip" 结尾即视为命中
+    // 版本段：-{version}.zip 或 -{version}-{platform}-{arch}.zip 视为命中
+    const escapedVersion = String(version).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const versionPattern = new RegExp(`-${escapedVersion}(-[^/]*)?\\.zip$`);
+    // 匹配函数：资产名命中版本段，且包含任一候选前缀（id / name）
     const matchAsset = (assetName) => {
-        for (const prefix of prefixCandidates) {
-            if (assetName === `${prefix}-${version}.zip`) return true;
-        }
-        return false;
+        if (!assetName || !versionPattern.test(assetName)) return false;
+        return prefixCandidates.some(prefix => assetName.includes(prefix));
     };
 
     // tag 候选：v 前缀优先，无 v 前缀兜底
@@ -464,12 +511,26 @@ async function getReleaseNotes(repoUrl, version) {
 async function probeRepo(repoUrl, options = {}) {
     const withAssets = !!options.withAssets;
     logger.info('[repo-probe] probeRepo start: url=%s withAssets=%s', repoUrl, withAssets);
-    const branch = await detectDefaultBranch(repoUrl);
+    let branch = await detectDefaultBranch(repoUrl);
     logger.info('[repo-probe] probeRepo: branch=%s', branch);
 
     const pkgUrl = getRawUrl(repoUrl, branch, 'package.json');
     logger.info('[repo-probe] probeRepo: fetching package.json: %s', pkgUrl);
-    const pkgResult = await fetchText(pkgUrl);
+    let pkgResult = await fetchText(pkgUrl);
+    // 分支推断失败（如仓库已删除 master 且默认分支探测不到）时，用常见默认分支再试一次
+    if (!pkgResult.text && pkgResult.statusCode === 404) {
+        for (const altBranch of ['main', 'master'].filter(b => b !== branch)) {
+            const altUrl = getRawUrl(repoUrl, altBranch, 'package.json');
+            logger.info('[repo-probe] probeRepo: package.json 404 on branch=%s, retry branch=%s url=%s',
+                branch, altBranch, altUrl);
+            const altResult = await fetchText(altUrl);
+            if (altResult.text) {
+                branch = altBranch;
+                pkgResult = altResult;
+                break;
+            }
+        }
+    }
     if (!pkgResult.text) {
         if (pkgResult.networkError === 'timeout') {
             throw new Error('网络请求超时，无法访问仓库。可能网络不稳定或 GitHub 访问受限，请检查网络后重试');
