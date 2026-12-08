@@ -4,6 +4,30 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/)。
 
+## [0.4.2] - 2026-12-08
+
+### fix | 问题修复 / Bug Fixes
+
+修复 Gitee 仓库默认分支探测失败：info/refs 匿名访问返回 401 时改用平台 API 的 default_branch，package.json 404 时自动尝试 main / master
+放宽 release 资产匹配规则，兼容 APP id 变更后的历史资产名，修复 Gitee 托管 APP（如 cb-airwar）安装时报“未找到 release 下载资产”
+
+Fix default-branch detection for Gitee repos: fall back to the platform API default_branch when anonymous info/refs returns 401, and retry main / master when package.json is missing
+Relax release asset matching to tolerate historical asset names after an app id change, fixing the "release asset not found" error when installing Gitee-hosted apps such as cb-airwar
+
+### feat | 新功能 / Features
+
+增加管理器退出可靠性机制：前端关闭监听就绪后才走确认流程，渲染进程异常或页面不可用时直接放行关闭
+
+Add exit reliability to the manager: the close confirmation flow only runs after the renderer registers its close handler, and the window closes directly if the renderer is crashed or unavailable
+
+### chore | 维护 / Maintenance
+
+package.json 补充仓库地址与问题反馈入口
+版本号升级至 0.4.2
+
+Add repository and issue tracker links to package.json
+Bump the version to 0.4.2
+
 ## [0.4.1] - 2026-11-27
 
 ### feat | 新功能 / Features
