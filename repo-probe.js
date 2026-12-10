@@ -52,6 +52,10 @@ const GITHUB_MIRROR_HOSTS = new Set([
     'raw.githubusercontent.com'
 ]);
 
+// 直连返回这些状态码时不能当作权威结论：GitHub 匿名 API 限额 60 次/小时且按出口 IP 共享，
+// 被限流时统一返回 403（次级限流可能返回 429），此时镜像线路的出口 IP 往往仍有额度。
+const RETRYABLE_HTTP_STATUS = new Set([403, 429]);
+
 /**
  * 构建某 URL 的候选线路：直连优先；GitHub 域名追加镜像兜底。
  * 直连可达时不会触发镜像，全程对用户透明。
@@ -105,7 +109,8 @@ function classifyNetworkError(e) {
  *
  * 策略：
  * - 首个成功响应即返回；成功后记住线路，后续请求优先复用（lastGoodRoute）
- * - 直连返回 HTTP 错误状态时视为权威结果（文件不存在 / 限流等），立即返回，不再试镜像
+ * - 直连返回 HTTP 错误状态时视为权威结果（文件不存在 / 私有仓库等），立即返回，不再试镜像
+ * - 例外：403 / 429 多为 API 限流（GitHub 匿名限额按出口 IP 共享），继续尝试镜像
  * - 镜像返回 HTTP 错误状态时继续尝试其它线路（镜像可能不支持该路径）
  * - 传输层失败（被墙 / 超时 / DNS）时继续尝试下一线路
  * - 全部失败时：只要出现过传输层错误，就按网络错误上报（比镜像的 404 更贴近真实原因）
@@ -136,13 +141,16 @@ async function requestWithFallback(url, opts = {}) {
             return { resp, statusCode: resp.status, networkError: null };
         } catch (e) {
             if (e.response) {
-                // 直连可达 → 返回的状态码是权威结果，直接返回，无需再试镜像
-                if (cand.name === 'direct') {
-                    logger.info('[repo-probe] request: direct HTTP %s url=%s', e.response.status, url);
-                    return { resp: null, statusCode: e.response.status, networkError: null };
+                const status = e.response.status;
+                // 直连可达 → 返回的状态码是权威结果，直接返回，无需再试镜像；
+                // 403/429 例外：多为限流（非资源不存在），继续尝试镜像线路
+                if (cand.name === 'direct' && !RETRYABLE_HTTP_STATUS.has(status)) {
+                    logger.info('[repo-probe] request: direct HTTP %s url=%s', status, url);
+                    return { resp: null, statusCode: status, networkError: null };
                 }
-                if (!firstHttp) firstHttp = { statusCode: e.response.status };
-                logger.info('[repo-probe] request: mirror %s HTTP %s url=%s', cand.name, e.response.status, url);
+                if (!firstHttp) firstHttp = { statusCode: status };
+                logger.info('[repo-probe] request: %s HTTP %s url=%s',
+                    cand.name === 'direct' ? 'direct (retryable)' : `mirror ${cand.name}`, status, url);
                 continue;
             }
             const info = classifyNetworkError(e);
@@ -338,6 +346,56 @@ function getReleaseApiUrl(repoUrl, tag) {
 }
 
 /**
+ * 通过 GitHub 网页端资产清单获取 release 下载 URL（API 兜底）
+ *
+ * api.github.com 匿名限额 60 次/小时且按出口 IP 共享，被限流时固定返回 403，
+ * 与「该 tag 确实没有资产」无法区分。网页端 /releases/expanded_assets/{tag}
+ * 不受该限额约束，返回的 HTML 中含 /{owner}/{repo}/releases/download/{tag}/{asset}
+ * 链接，可据此反解析出资产名。
+ *
+ * @param {string} repoUrl 仓库地址
+ * @param {string} tag release tag
+ * @param {(name:string)=>boolean} matchAsset 资产名匹配函数
+ * @returns {Promise<{url: string|null, statusCode: number|null}>}
+ *   url 为空时 statusCode 标识页面结果：200（tag 存在但无匹配资产）/ 404（tag 不存在）/ 其它（线路不可用）
+ */
+async function getGithubAssetUrlFromHtml(repoUrl, tag, matchAsset) {
+    const info = parseRepo(repoUrl);
+    if (!info || info.platform !== 'github') return { url: null, statusCode: null };
+    const pageUrl = `${info.raw}/releases/expanded_assets/${encodeURIComponent(tag)}`;
+    const { resp, statusCode, networkError } = await requestWithFallback(pageUrl, {
+        // 网页端返回 HTML，禁用自动 JSON 解析
+        transformResponse: [(data) => data]
+    });
+    if (!resp || resp.status !== 200) {
+        logger.info('[repo-probe] getGithubAssetUrlFromHtml: page unavailable status=%s networkError=%s url=%s',
+            statusCode, networkError || '(none)', pageUrl);
+        return { url: null, statusCode };
+    }
+    const html = String(resp.data);
+    // 只取 releases/download 链接，避免把源码归档 zip 等无关链接算进来
+    const linkRe = /href="(\/[^"]*\/releases\/download\/[^"]+)"/g;
+    let m;
+    while ((m = linkRe.exec(html))) {
+        const href = m[1];
+        let assetName;
+        try {
+            assetName = decodeURIComponent(href.split('/').pop() || '');
+        } catch (_) {
+            assetName = href.split('/').pop() || '';
+        }
+        if (matchAsset(assetName)) {
+            // href 里带的是重定向后的真实 owner/repo（仓库改名后旧地址会 301）
+            const url = `https://github.com${href}`;
+            logger.info('[repo-probe] getGithubAssetUrlFromHtml: found asset=%s url=%s', assetName, url);
+            return { url, statusCode };
+        }
+    }
+    logger.info('[repo-probe] getGithubAssetUrlFromHtml: asset not found, page=%s', pageUrl);
+    return { url: null, statusCode };
+}
+
+/**
  * 获取 release 中指定资产的下载 URL
  *
  * tag 命名兼容：仓库 release tag 可能是 v1.0.0 或 1.0.0，按顺序尝试
@@ -349,11 +407,14 @@ function getReleaseApiUrl(repoUrl, tag) {
  * 且仓库改动 id（如从 com.github.* 改为 com.gitee.*）后历史 release 资产名不会重打，
  * 故匹配放宽为「以 -{version}.zip 结尾（允许 -{platform}-{arch} 后缀）+ 资产名包含候选前缀」。
  *
+ * 查询顺序：平台 API → GitHub 网页端资产清单（API 被限流/不可用时的兜底）。
+ *
  * @param {string} repoUrl 仓库地址
  * @param {string} appIdentifier APP 标识（优先 pkg.id，兜底 pkg.name）
  * @param {string} name APP name（兜底匹配）
  * @param {string} version APP version
- * @returns {Promise<string|null>} 下载 URL，找不到返回 null
+ * @returns {Promise<{downloadUrl: string|null, failure: string|null}>}
+ *   downloadUrl 为空时 failure 标识失败原因：'rateLimited'（API 被限流）/ 'notFound'（无该资产）
  */
 async function getReleaseDownloadUrl(repoUrl, appIdentifier, name, version) {
     // 候选资产名前缀（去重）：id 优先 + name 兜底
@@ -377,16 +438,21 @@ async function getReleaseDownloadUrl(repoUrl, appIdentifier, name, version) {
         // 非 github/gitee/gitlab 平台，无 API，直接拼接 GitHub 风格 URL（用第一个候选前缀）
         const fallback = `${normalizeRepoUrl(repoUrl)}/releases/download/${tagCandidates[0]}/${prefixCandidates[0]}-${version}.zip`;
         logger.info('[repo-probe] getReleaseDownloadUrl: no API url, fallback=%s', fallback);
-        return fallback;
+        return { downloadUrl: fallback, failure: null };
     }
 
     logger.info('[repo-probe] getReleaseDownloadUrl: prefixes=%j, version=%s, apiUrls=%j', prefixCandidates, version, apiUrls);
 
+    // 是否出现过限流：决定最终失败原因是「稍后重试」还是「确实没有该资产」
+    let rateLimited = false;
+
     for (const apiUrl of apiUrls) {
-        // 直连优先，GitHub API 域名追加镜像兜底
+        // 直连优先，GitHub API 域名追加镜像兜底（403/429 会继续试镜像）
         const { data, statusCode, networkError } = await fetchJson(apiUrl, { 'Accept': 'application/vnd.github+json' });
         logger.info('[repo-probe] getReleaseDownloadUrl: api result status=%s networkError=%s url=%s',
             statusCode, networkError || '(none)', apiUrl);
+
+        if (statusCode === 403 || statusCode === 429) rateLimited = true;
 
         // 容错：部分平台（如 gitee）tag 不存在时 API 返回字面量 null，axios 解析后为 JS null
         if (!data || typeof data !== 'object') {
@@ -398,12 +464,25 @@ async function getReleaseDownloadUrl(repoUrl, appIdentifier, name, version) {
         const found = assets.find(a => matchAsset(a.name));
         if (found) {
             logger.info('[repo-probe] getReleaseDownloadUrl: found asset=%s url=%s', found.browser_download_url, apiUrl);
-            return found.browser_download_url;
+            return { downloadUrl: found.browser_download_url, failure: null };
         }
         logger.info('[repo-probe] getReleaseDownloadUrl: asset not found, prefixes=%j, available=%j url=%s', prefixCandidates, assets.map(a => a.name), apiUrl);
     }
 
-    return null;
+    // API 兜底：被限流或 API 不可用时改用网页端资产清单（不受 API 限额约束）
+    // 网页端能正常给出结论（200 无匹配资产 / 404 无该 tag）时，失败原因即为「确实没有资产」
+    let htmlConclusive = false;
+    for (const tag of tagCandidates) {
+        const htmlResult = await getGithubAssetUrlFromHtml(repoUrl, tag, matchAsset);
+        if (htmlResult.url) return { downloadUrl: htmlResult.url, failure: null };
+        if (htmlResult.statusCode === 200 || htmlResult.statusCode === 404) htmlConclusive = true;
+    }
+
+    // 只有在「网页端也拿不到结论」时，才把失败归因为限流（提示用户稍后重试）
+    const failure = (rateLimited && !htmlConclusive) ? 'rateLimited' : 'notFound';
+    logger.warn('[repo-probe] getReleaseDownloadUrl: no download url, repoUrl=%s version=%s rateLimited=%s htmlConclusive=%s failure=%s',
+        repoUrl, version, rateLimited, htmlConclusive, failure);
+    return { downloadUrl: null, failure };
 }
 
 /**

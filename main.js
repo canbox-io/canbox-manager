@@ -3799,16 +3799,21 @@ async function installByRepoUrl(repoUrl, options = {}) {
         }
 
         // 4. 下载（复用现有逻辑，与原 installRepo 完全相同）
-        const downloadUrl = await repoProbe.getReleaseDownloadUrl(
+        const releaseLookup = await repoProbe.getReleaseDownloadUrl(
             repoUrl, record.appId || record.name, record.name, record.version
         );
+        const downloadUrl = releaseLookup && releaseLookup.downloadUrl;
         if (!downloadUrl) {
-            logger.error('[install] step4 release asset not found, repoUrl=%s name=%s version=%s',
-                repoUrl, record.name, record.version);
+            // 区分「API 被限流（稍后重试即可）」与「仓库确实没有该版本资产」，避免误导用户
+            const rateLimited = !!releaseLookup && releaseLookup.failure === 'rateLimited';
+            logger.error('[install] step4 release asset not found, repoUrl=%s name=%s version=%s reason=%s',
+                repoUrl, record.name, record.version, rateLimited ? 'rate-limited' : 'not-found');
             return {
                 success: false,
-                error: `未找到 ${record.name} v${record.version} 的 release 下载资产，请确认仓库已发布对应版本，或等待数据源同步到新版本`,
-                errorCode: 'repos.releaseAssetNotFound',
+                error: rateLimited
+                    ? `${record.name} v${record.version} 的下载地址查询被 GitHub 限流，请稍后重试`
+                    : `未找到 ${record.name} v${record.version} 的 release 下载资产，请确认仓库已发布对应版本，或等待数据源同步到新版本`,
+                errorCode: rateLimited ? 'repos.releaseRateLimited' : 'repos.releaseAssetNotFound',
                 errorParams: { name: record.name, version: record.version }
             };
         }

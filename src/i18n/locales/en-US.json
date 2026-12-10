@@ -100,6 +100,7 @@
         "installSuccess": "Installed successfully",
         "installFailed": "Installation failed",
         "releaseAssetNotFound": "No release asset found for {name} v{version}. Please make sure the repository has published this version, or wait for the data source to sync to a newer version.",
+        "releaseRateLimited": "GitHub API is temporarily rate limited, so the download URL for {name} v{version} could not be resolved. Please try again later.",
         "installed": "Installed",
         "hasUpdate": "Update available",
         "probeFailed": "Probe failed",
